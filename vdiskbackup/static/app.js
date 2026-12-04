@@ -45,6 +45,15 @@
     downloadInfo: $("download-info"),
     btnDownload: $("btn-download"),
     historyBody: $("history-body"),
+
+    pruneId: $("prune-id"),
+    btnPrune: $("btn-prune"),
+    pruneBadge: $("prune-badge"),
+    pruneStatus: $("prune-status"),
+    pruneReleased: $("prune-released"),
+    pruneHeld: $("prune-held"),
+    pruneActiveDl: $("prune-active-dl"),
+    pruneHistoryBody: $("prune-history-body"),
   };
 
   const state = {
@@ -274,7 +283,9 @@
     ui.mBlocks.textContent = `${s.exported_blocks ?? 0} / ${s.total_blocks ?? 0}`;
 
     const busy = s.busy;
-    ui.btnStart.disabled = busy;
+    const pruneBusy = !!(data.prune && data.prune.busy);
+    ui.btnStart.disabled = busy || pruneBusy;
+    ui.btnPrune.disabled = pruneBusy;
     ui.btnPause.disabled = !busy || s.paused || s.phase === "aborting";
     ui.btnDelay.disabled = !busy || s.phase === "aborting";
     ui.btnResume.disabled = !busy || !s.paused;
@@ -289,9 +300,11 @@
 
     renderDownload(data.download, s);
     renderHistory(data.history || []);
+    renderPrune(data.prune, data.downloads);
 
     // Keep polling while a worker is live.
-    const shouldPoll = s.busy || s.phase === "aborting";
+    const shouldPoll = s.busy || s.phase === "aborting"
+      || (data.prune && data.prune.busy);
     if (shouldPoll && !state.pollTimer) {
       state.pollTimer = setInterval(() => refreshStatus().catch(() => {}), 400);
     } else if (!shouldPoll && state.pollTimer) {
@@ -330,11 +343,13 @@
     }
     ui.historyBody.innerHTML = rows.map((h) => {
       const base = h.base_id === 0 ? "全零盘" : `#${h.base_id}`;
-      const note = h.error || (h.status === "success" ? "已发布增量包" : "—");
-      return `<tr class="status-${h.status}">
+      const retired = h.status === "success" && h.downloadable === false;
+      const note = h.error || (retired ? "已淘汰（包已释放，增量并入后继）"
+        : h.status === "success" ? "已发布增量包" : "—");
+      return `<tr class="${retired ? "status-pruned" : `status-${h.status}`}">
         <td class="mono">#${h.id}</td>
         <td class="mono">${base}</td>
-        <td>${h.status}</td>
+        <td>${retired ? "success·已淘汰" : h.status}</td>
         <td class="num">${h.exported_blocks}</td>
         <td class="mono">${fmtMs(h.export_ms)}</td>
         <td class="mono">${fmtMs(h.disk_write_ms)}</td>
@@ -343,6 +358,96 @@
         <td>${escapeHtml(String(note))}</td>
       </tr>`;
     }).join("");
+  }
+
+  // --------------------------------------------------------------- pruning
+  const PRUNE_PHASE_LABELS = {
+    idle: ["未运行", "badge-idle"],
+    running: ["淘汰中", "badge-pruning"],
+    success: ["淘汰成功", "badge-success"],
+    failed: ["淘汰失败", "badge-failed"],
+  };
+
+  function renderPrune(prune, downloads) {
+    const p = prune || { phase: "idle", busy: false, history: [] };
+    const [label, cls] = PRUNE_PHASE_LABELS[p.phase] || [p.phase, "badge-idle"];
+    ui.pruneBadge.textContent = label;
+    ui.pruneBadge.className = `badge ${cls}`;
+    ui.btnPrune.disabled = !!p.busy;
+
+    const dl = downloads || {};
+    ui.pruneReleased.textContent = fmtBytes(p.released_bytes);
+    ui.pruneHeld.textContent = fmtBytes(
+      dl.retired_held_bytes != null ? dl.retired_held_bytes : (p.held_bytes || 0),
+    );
+    ui.pruneActiveDl.textContent =
+      `${dl.active_downloads ?? 0} 个 / ${fmtBytes(dl.active_bytes ?? 0)}`;
+
+    if (p.phase === "success") {
+      ui.pruneStatus.style.color = "var(--ok)";
+      ui.pruneStatus.textContent =
+        `${p.message}\n旧 ZIP 已释放 ${fmtBytes(p.released_bytes)}` +
+        `；仍被在途下载占用 ${fmtBytes(dl.retired_held_bytes ?? p.held_bytes ?? 0)}` +
+        `（淘汰不等待慢下载，下载结束后字节自动归还）。`;
+    } else if (p.phase === "failed") {
+      ui.pruneStatus.style.color = "var(--bad)";
+      ui.pruneStatus.textContent = p.message || p.error || "淘汰失败，原链未改动。";
+    } else if (p.phase === "running") {
+      ui.pruneStatus.style.color = "var(--warn)";
+      ui.pruneStatus.textContent = p.message || "淘汰进行中…";
+    } else {
+      ui.pruneStatus.style.color = "var(--muted)";
+      ui.pruneStatus.textContent = "尚未执行淘汰。";
+    }
+
+    renderPruneHistory(p.history || []);
+  }
+
+  function renderPruneHistory(rows) {
+    if (!rows.length) {
+      ui.pruneHistoryBody.innerHTML =
+        `<tr><td colspan="9" class="muted">暂无淘汰记录</td></tr>`;
+      return;
+    }
+    ui.pruneHistoryBody.innerHTML = rows.map((h) => {
+      const note = h.error
+        || (h.status === "success"
+          ? `#${h.successor_id} 已改接到基准 #${h.new_base_id}`
+          : "—");
+      return `<tr class="status-${h.status === "success" ? "success" : "failed"}">
+        <td class="mono">#${h.id}</td>
+        <td class="mono">#${h.pruned_id}</td>
+        <td class="mono">#${h.successor_id}</td>
+        <td class="mono">#${h.new_base_id}</td>
+        <td>${h.status}</td>
+        <td class="mono">${fmtBytes(h.released_bytes)}</td>
+        <td class="mono">${fmtBytes(h.held_bytes)}</td>
+        <td class="mono">${fmtBytes(h.new_package_bytes)}</td>
+        <td>${escapeHtml(String(note))}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  async function doPrune() {
+    const id = Number(ui.pruneId.value);
+    if (!Number.isInteger(id) || id <= 0) {
+      ui.pruneStatus.style.color = "var(--bad)";
+      ui.pruneStatus.textContent = "请输入有效的待淘汰备份号。";
+      return;
+    }
+    ui.btnPrune.disabled = true;
+    try {
+      const r = await api("/api/prune/start", {
+        method: "POST",
+        body: JSON.stringify({ backup_id: id }),
+      });
+      renderPrune(r, r.downloads);
+      await refreshStatus();
+    } catch (err) {
+      ui.pruneStatus.style.color = "var(--bad)";
+      ui.pruneStatus.textContent = `淘汰失败：${err.message}（原链与原 ZIP 未改动）`;
+      await refreshStatus();
+    }
   }
 
   function escapeHtml(s) {
@@ -404,6 +509,10 @@
     ui.btnPause.addEventListener("click", () => doAction("/api/backup/pause", "已暂停导出"));
     ui.btnResume.addEventListener("click", () => doAction("/api/backup/resume", "已继续导出"));
     ui.btnAbort.addEventListener("click", () => doAction("/api/backup/abort", "已请求中止"));
+    ui.btnPrune.addEventListener("click", () => doPrune().catch((e) => {
+      ui.pruneStatus.style.color = "var(--bad)";
+      ui.pruneStatus.textContent = `淘汰失败：${e.message}`;
+    }));
 
     ui.btnDownload.addEventListener("click", (ev) => {
       if (ui.btnDownload.classList.contains("disabled")) ev.preventDefault();

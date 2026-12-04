@@ -137,6 +137,42 @@
         </div>
         <a id="btn-download" class="button disabled" href="#" aria-disabled="true">下载增量包</a>
       </div>
+
+      <div class="prune-box">
+        <div class="panel-head">
+          <h3>淘汰中间恢复点</h3>
+          <span id="prune-badge" class="badge badge-idle">未运行</span>
+        </div>
+        <p class="hint muted">
+          仅支持完整、无分支的线性链：把直接后继的增量并入待淘汰点并改接到其原基准，
+          后继包编号与 ZIP 格式不变；清零块按普通改写保留。淘汰与备份导出互斥，盘块读写不受影响。
+        </p>
+        <div class="row">
+          <label class="inline">
+            待淘汰备份号
+            <input id="prune-id" type="number" min="1" step="1" placeholder="如 2">
+          </label>
+          <button id="btn-prune" class="danger">淘汰该恢复点</button>
+        </div>
+        <div id="prune-status" class="status-line">尚未执行淘汰。</div>
+        <div class="metrics prune-metrics">
+          <div class="metric">
+            <span class="metric-label">旧 ZIP 已释放</span>
+            <span id="prune-released" class="metric-value">—</span>
+            <span class="metric-sub muted">逻辑删除的旧包字节</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">仍被下载占用</span>
+            <span id="prune-held" class="metric-value">—</span>
+            <span class="metric-sub muted">在途旧 ZIP 的未释放 inode</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">活跃下载</span>
+            <span id="prune-active-dl" class="metric-value">—</span>
+            <span class="metric-sub muted">当前全部 ZIP 下载数</span>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="panel history-panel">
@@ -150,6 +186,21 @@
         </thead>
         <tbody id="history-body">
           <tr><td colspan="9" class="muted">暂无记录</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="panel history-panel">
+      <div class="panel-head"><h2>淘汰记录</h2></div>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>淘汰点</th><th>后继</th><th>新基准</th><th>状态</th>
+            <th>已释放字节</th><th>下载占用</th><th>新包字节</th><th>说明</th>
+          </tr>
+        </thead>
+        <tbody id="prune-history-body">
+          <tr><td colspan="9" class="muted">暂无淘汰记录</td></tr>
         </tbody>
       </table>
     </section>

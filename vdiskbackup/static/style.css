@@ -126,6 +126,8 @@ a.button { padding: 9px 16px; }
 .badge-paused { color: var(--warn); border-color: rgba(227,179,65,.45); }
 .badge-success { color: var(--ok); border-color: rgba(62,207,142,.45); }
 .badge-aborted, .badge-failed { color: var(--bad); border-color: rgba(229,83,75,.45); }
+.badge-pruning { color: var(--warn); border-color: rgba(227,179,61,.5); }
+.badge-pruned { color: var(--muted); border-color: var(--line); }
 
 .kv-grid {
   display: grid;
@@ -247,6 +249,18 @@ th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: upp
 td.num, td.mono { font-family: var(--mono); }
 tr.status-aborted td, tr.status-failed td { color: var(--bad); }
 tr.status-success td { color: var(--text); }
+tr.status-pruned td { color: var(--muted); font-style: italic; }
+
+.prune-box {
+  margin-top: 14px;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.prune-box .panel-head { margin-bottom: 6px; }
+.prune-box h3 { font-size: 14px; }
+.prune-metrics { margin-top: 10px; }
 
 .muted { color: var(--muted); }
 .hint { font-size: 12px; margin: 10px 0 0; }

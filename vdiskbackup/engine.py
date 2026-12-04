@@ -71,10 +71,13 @@ class RunState:
 
 
 class BackupManager:
-    def __init__(self, store: Store, packages_dir: str | os.PathLike[str]):
+    def __init__(self, store: Store, packages_dir: str | os.PathLike[str],
+                 gate=None):
         self.store = store
         self.packages_dir = Path(packages_dir)
         self.packages_dir.mkdir(parents=True, exist_ok=True)
+        # Shared with the prune manager: exports and pruning never overlap.
+        self.gate = gate
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._pause = threading.Event()
@@ -154,6 +157,11 @@ class BackupManager:
         with self._lock:
             if self.busy():
                 raise RuntimeError("a backup is already running")
+            if self.gate is not None:
+                # Refuse while a prune owns the shared gate; block writes do
+                # not take this lock, so disk I/O continues during a prune.
+                with self.gate.lock:
+                    self.gate.ensure_idle_for_backup()
             retry_of = None
             if retry:
                 attempt = self._newest_retryable()

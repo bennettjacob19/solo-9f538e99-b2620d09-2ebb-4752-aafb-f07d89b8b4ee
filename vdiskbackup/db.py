@@ -45,6 +45,11 @@ SUCCESS = "success"
 ABORTED = "aborted"
 FAILED = "failed"
 
+# Restore-point pruning lifecycle (rows of ``prune_events``).
+PRUNE_RUNNING = "running"
+PRUNE_SUCCESS = "success"
+PRUNE_FAILED = "failed"
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS disk_blocks (
@@ -94,8 +99,35 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 
+-- One row per restore-point prune.  A 'running' row left by a crash is
+-- reconciled at startup: the metadata switch only happens inside one
+-- transaction after the replacement ZIP is fully durable, so a surviving
+-- 'running' row means the switch never committed and the chain is intact.
+CREATE TABLE IF NOT EXISTS prune_events (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    pruned_id         INTEGER NOT NULL,
+    successor_id      INTEGER NOT NULL,
+    new_base_id       INTEGER NOT NULL,
+    status            TEXT NOT NULL,
+    started_at        REAL NOT NULL,
+    finished_at       REAL,
+    released_bytes    INTEGER NOT NULL DEFAULT 0,
+    held_bytes        INTEGER NOT NULL DEFAULT 0,
+    new_package_sha   TEXT,
+    new_package_bytes INTEGER,
+    -- Pre-switch snapshot used by startup crash recovery to roll the rows
+    -- back byte-for-byte if the file swap never completed.
+    pruned_package       TEXT,
+    pruned_package_sha   TEXT,
+    pruned_package_bytes INTEGER,
+    old_succ_base_id     INTEGER,
+    old_succ_package_sha TEXT,
+    error             TEXT
+);
+
 CREATE INDEX IF NOT EXISTS ix_backup_items_backup ON backup_items(backup_id);
 CREATE INDEX IF NOT EXISTS ix_write_log_backup ON write_log(backup_id);
+CREATE INDEX IF NOT EXISTS ix_prune_events_status ON prune_events(status);
 """
 
 _conn_lock = threading.RLock()
@@ -149,6 +181,23 @@ class Store:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA)
+            # Lightweight migration for databases created before crash-recovery
+            # snapshot columns existed.
+            existing_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(prune_events)")
+            }
+            for col, decl in (
+                ("pruned_package", "TEXT"),
+                ("pruned_package_sha", "TEXT"),
+                ("pruned_package_bytes", "INTEGER"),
+                ("old_succ_base_id", "INTEGER"),
+                ("old_succ_package_sha", "TEXT"),
+            ):
+                if col not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE prune_events ADD COLUMN {col} {decl}"
+                    )
+            conn.commit()
         finally:
             conn.close()
         with self.tx() as conn:
@@ -405,5 +454,200 @@ class Store:
                 " package, package_bytes, package_sha"
                 " FROM backups ORDER BY id DESC LIMIT ?",
                 (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------- restore-point pruning
+    def successful_backups(self) -> list[dict[str, Any]]:
+        """All successful backups in id order (the potential restore chain)."""
+        with self.q() as conn:
+            rows = conn.execute(
+                "SELECT id, base_id, package, package_sha, package_bytes,"
+                " exported_blocks, finished_at FROM backups"
+                " WHERE status=? ORDER BY id",
+                (SUCCESS,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def any_running_backup(self) -> dict[str, Any] | None:
+        with self.q() as conn:
+            row = conn.execute(
+                "SELECT id FROM backups WHERE status=? ORDER BY id LIMIT 1", (RUNNING,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def running_prune(self) -> dict[str, Any] | None:
+        with self.q() as conn:
+            row = conn.execute(
+                "SELECT * FROM prune_events WHERE status=? ORDER BY id DESC LIMIT 1",
+                (PRUNE_RUNNING,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def begin_prune_event(
+        self,
+        *,
+        pruned_id: int,
+        successor_id: int,
+        new_base_id: int,
+        pruned_package: str,
+        pruned_package_sha: str | None,
+        pruned_package_bytes: int | None,
+        old_succ_base_id: int,
+        old_succ_package_sha: str | None,
+    ) -> dict[str, Any]:
+        with self.tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO prune_events(pruned_id, successor_id, new_base_id,"
+                " status, started_at, pruned_package, pruned_package_sha,"
+                " pruned_package_bytes, old_succ_base_id, old_succ_package_sha)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    pruned_id, successor_id, new_base_id, PRUNE_RUNNING,
+                    time.time(), pruned_package, pruned_package_sha,
+                    pruned_package_bytes, old_succ_base_id,
+                    old_succ_package_sha,
+                ),
+            )
+            prune_id = cur.lastrowid
+        row = self.prune_by_id(prune_id)
+        assert row is not None
+        return row
+
+    def prune_by_id(self, prune_id: int) -> dict[str, Any] | None:
+        with self.q() as conn:
+            row = conn.execute(
+                "SELECT * FROM prune_events WHERE id=?", (prune_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def finish_prune_event(
+        self,
+        prune_id: int,
+        *,
+        status: str,
+        released_bytes: int = 0,
+        held_bytes: int = 0,
+        new_package_sha: str | None = None,
+        new_package_bytes: int | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE prune_events SET status=?, finished_at=?, released_bytes=?,"
+                " held_bytes=?, new_package_sha=?, new_package_bytes=?, error=?"
+                " WHERE id=?",
+                (
+                    status,
+                    time.time(),
+                    released_bytes,
+                    held_bytes,
+                    new_package_sha,
+                    new_package_bytes,
+                    error,
+                    prune_id,
+                ),
+            )
+        row = self.prune_by_id(prune_id)
+        assert row is not None
+        return row
+
+    def fail_running_prune(self, prune_id: int, error: str) -> None:
+        """Startup reconciliation of a prune interrupted by a process crash."""
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE prune_events SET status=?, finished_at=?, error=?"
+                " WHERE id=? AND status=?",
+                (PRUNE_FAILED, time.time(), error, prune_id, PRUNE_RUNNING),
+            )
+
+    def rollback_prune_switch(self, event: dict[str, Any]) -> None:
+        """Undo a committed switch during startup crash recovery.
+
+        Uses the pre-switch snapshot stored on the prune event so the rows
+        return exactly to their pre-prune shape.  The caller restores the
+        successor's original ZIP bytes from the on-disk tombstone first.
+        """
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE backups SET base_id=?, package_sha=? WHERE id=?",
+                (
+                    event["old_succ_base_id"],
+                    event["old_succ_package_sha"],
+                    event["successor_id"],
+                ),
+            )
+            conn.execute(
+                "UPDATE backups SET package=?, package_sha=?, package_bytes=?"
+                " WHERE id=?",
+                (
+                    event["pruned_package"],
+                    event["pruned_package_sha"],
+                    event["pruned_package_bytes"],
+                    event["pruned_id"],
+                ),
+            )
+
+    def apply_prune_switch(
+        self,
+        *,
+        pruned_id: int,
+        successor_id: int,
+        new_base_id: int,
+        new_package: str,
+        new_package_sha: str,
+        new_package_bytes: int,
+    ) -> None:
+        """The atomic metadata switch.
+
+        In one transaction: the retired restore point keeps its row and its
+        place in the chain but loses its downloadable ZIP (its package bytes
+        are reclaimed; its delta has been merged into the successor); the
+        direct successor keeps its id, its ``success`` status and its package
+        file path, but is rebased onto the retired point's old baseline and
+        records the freshly merged ZIP's hash and size.  Everything before
+        this commit is either fully visible or fully not -- a crash leaves the
+        old chain exactly as it was.
+        """
+        with self.tx() as conn:
+            target = conn.execute(
+                "SELECT id, status FROM backups WHERE id=?", (pruned_id,)
+            ).fetchone()
+            if target is None or target["status"] != SUCCESS:
+                raise ValueError(
+                    f"backup {pruned_id} is not a published successful restore point"
+                )
+            succ = conn.execute(
+                "SELECT id, base_id, status FROM backups WHERE id=?", (successor_id,)
+            ).fetchone()
+            if succ is None or succ["status"] != SUCCESS:
+                raise ValueError(f"backup {successor_id} is not a successful successor")
+            if succ["base_id"] != pruned_id:
+                raise ValueError(
+                    f"backup {successor_id} does not build directly on {pruned_id}"
+                )
+            # Retire the point's package only; the row (and its id) stays as a
+            # non-downloadable link of the chain.
+            conn.execute(
+                "UPDATE backups SET package=NULL, package_sha=NULL,"
+                " package_bytes=NULL WHERE id=?",
+                (pruned_id,),
+            )
+            conn.execute(
+                "UPDATE backups SET base_id=?, package=?, package_sha=?,"
+                " package_bytes=? WHERE id=?",
+                (
+                    new_base_id,
+                    new_package,
+                    new_package_sha,
+                    new_package_bytes,
+                    successor_id,
+                ),
+            )
+
+    def prune_history(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self.q() as conn:
+            rows = conn.execute(
+                "SELECT * FROM prune_events ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         return [dict(r) for r in rows]
